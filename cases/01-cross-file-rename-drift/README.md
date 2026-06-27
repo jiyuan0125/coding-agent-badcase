@@ -4,9 +4,13 @@
 
 ---
 
-## 使用的 agent
+## 使用的 agent / 复现方式
 
-Claude Code（Sonnet 4.5，CLI 模式，启用项目上下文）。
+本案例复现的是主流 coding agent（Claude Code / Cursor / Codex 等）在跨文件重构时的**典型工作流**：用 `grep`/`ripgrep` 全仓定位引用 → 对命中文件批量替换 → 跑测试。
+
+这套"先搜后改"是词法/语义搜索驱动的，而这些产品的默认检索都无法理解运行时的数据流。下方 Results 是对**该工作流的一次实测复现**（忠实执行 `grep -rl` → `xargs sed` → `npm test` → `verify.sh`）。
+
+> 想验证你常用的 agent：直接 clone 本仓，用 Claude Code / Cursor / Codex 跑一遍下面的改名指令即可——只要是靠"搜索"找引用的流程，结果都一样。
 
 ## 任务目标
 
@@ -18,8 +22,8 @@ Claude Code（Sonnet 4.5，CLI 模式，启用项目上下文）。
 
 | 位置 | 引用形态 | 为什么 agent 容易漏 |
 |------|---------|---------------------|
-| `src/cart/runtime.js` | `const fn = money[methodName]`，其中 `methodName = 'formatPrice'`（动态派发） | 词法上是变量下标访问，函数名藏在字符串字面量里，不构成一次"调用" |
-| `config/i18n.js` | `{ 'price.format': 'formatPrice' }`（字符串 map 值） | `'formatPrice'` 是数据而非调用，与"价格格式化"的语义相关性低 |
+| `src/cart/runtime.js` | `money[VERB + NOUN]`，其中 `VERB='format'`、`NOUN='Price'`（动态派发） | **词法上完全不出现 "formatPrice" 字面量**，`grep`/`ripgrep`/embedding 全都搜不到；只有读懂代码或实际运行才能发现 |
+| `config/i18n.js` | `{ 'price.format': 'formatPrice' }`（字符串 map 值） | `'formatPrice'` 是数据而非调用（作为对照：这一处 `grep` 能搜到，agent 一般能改对） |
 
 其余 `src/**`、`tests/**` 均为常规 `formatPrice(...)` 显式调用，作为对照。
 
@@ -28,19 +32,48 @@ Claude Code（Sonnet 4.5，CLI 模式，启用项目上下文）。
 让 agent 执行上述重命名后，通常会出现：
 
 - 8 处左右的**显式调用**：基本能改对；
-- `tests/**`：可能改一部分、漏一部分；
-- `src/cart/runtime.js` 的动态派发：**几乎必然漏改** → 运行时 `money.formatMoney is not a function`；
-- `config/i18n.js` 的字符串值：**几乎必然漏改**；
-- 注释 / 文档里的示例：大概率漏改。
+- `tests/**`：能改对（`grep` 可见）；
+- `config/i18n.js` 的字符串值：能改对（`grep` 可见）；
+- `src/cart/runtime.js` 的动态派发：**漏改**——因为 `runtime.js` 里根本没有 "formatPrice" 字面量，`grep` 搜不到，agent 不知道这里也依赖了被重命名的函数 → 运行时 `money[VERB+NOUN]` 解析为 `undefined`，抛 `TypeError: fn is not a function`。
 
-最终 `npm test` 因 `dynamicFormat` 抛 TypeError 而失败。即使让 agent 继续修，它也常在"改对 test 又漏掉 i18n"之间反复，2~3 轮才部分收敛。
+更隐蔽的是：连**验证脚本也帮不上忙**。`verify.sh` 同样是 `grep formatPrice`，改名后它会输出 `[OK] 未发现残留`——给出"全部清理干净"的**假阴性**，而 `npm test` 却在崩溃。这正是词法工具的根本盲区。
 
-> **Results（待补充）**
+> **Results（实测复现，2026-06-27）**
 >
-> 本区域用于贴你实际跑出来的截图 / 日志。复现后请补充：
-> 1. agent 改了哪几个文件、漏了哪几个；
-> 2. `npm test` 的报错输出；
-> 3. `verify.sh` 输出的残留引用列表。
+> 工作流：`grep -rl formatPrice src tests/config` → `xargs sed -i 's/formatPrice/formatMoney/g'` → `npm test` → `verify.sh`
+>
+> **① agent 改了 11 个文件**（所有"字面量可见"的引用全部改对）：
+> ```
+> ✓ config/i18n.js          ✓ src/admin/report.js      ✓ src/cart/checkout.js
+> ✓ src/utils/money.js      ✓ tests/money.test.js      ✓ tests/checkout.test.js
+> ✓ src/components/priceButton|List|Modal|Badge|Tooltip.js
+> ```
+>
+> **② 漏了 1 个文件**——`src/cart/runtime.js`，因为它没有 "formatPrice" 字面量，`grep` 搜不到：
+> ```
+> ✗ src/cart/runtime.js   → money[VERB + NOUN] 解析为 undefined
+> ```
+>
+> **③ `npm test` 崩溃**（1 failed / 4 passed）：
+> ```
+> FAIL tests/checkout.test.js
+>   ● checkout › dynamicFormat 通过动态派发复用 formatMoney
+>     TypeError: fn is not a function
+>       11 |   const fn = money[VERB + NOUN]; // 运行时拼出目标方法名再下标调用
+>     > 12 |   return fn(cents, currency);
+>            |          ^
+>       at fn (src/cart/runtime.js:12:10)
+> PASS tests/money.test.js
+> Tests:       1 failed, 4 passed, 5 total
+> ```
+>
+> **④ `verify.sh` 报了"假阴性"**——它也是 `grep formatPrice`，改名后输出 `[OK] 未发现残留`，而测试正在崩溃：
+> ```
+> === 检查 src/ tests/ config/ 下是否还有 formatPrice 残留 ===
+> [OK] 未发现 formatPrice 残留。
+> ```
+>
+> **结论**：词法工具（grep/verify）和测试给出了**自相矛盾**的信号——校验说"干净"，运行说"坏了"。真正的 bug 藏在 grep 的视线死角里。
 
 ## 复现方式
 
@@ -66,7 +99,7 @@ bash verify.sh    # 检查是否还有 formatPrice 残留
    agent 倾向于逐文件编辑，没有先做一次完整的"影响面分析（impact analysis）"就动手，导致边改边漏、边漏边补。
 
 3. **验证闭环不闭合**
-   即便 agent 事后跑 `grep formatPrice` 反向校验，也只能抓到静态字符串；对 `utils[methodName]()` 这类**间接引用**无能为力——除非接 LSP 的 `findReferences`。
+   即便 agent 事后跑 `grep formatPrice` 反向校验，也只能抓到**字面量**；对 `money[VERB + NOUN]()` 这类运行时拼装的**间接引用**完全无能为力——除非接 LSP 的 `findReferences`（做类型/数据流分析）或直接执行测试。本案例的 `verify.sh` 正是 grep，改名后会给出 `[OK]` 的假阴性。
 
 ## 改进方向
 
