@@ -1,0 +1,12 @@
+{
+  "name": "cross-file-rename-drift",
+  "version": "1.0.0",
+  "private": true,
+  "description": "可复现的 coding agent 跨文件重命名重构漂移 badcase",
+  "scripts": {
+    "test": "jest"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0"
+  }
+}
